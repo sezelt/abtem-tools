@@ -1,8 +1,10 @@
-import abtem
-import numpy as np
+from contextlib import nullcontext
 from typing import Tuple, Union
 
-__all__ = ["BinnedPixelatedDetector", "ConfocalDetector"]
+import abtem
+import numpy as np
+
+__all__ = ["BinnedPixelatedDetector", "ConfocalDetector", "DistortedPixelatedDetector"]
 
 
 def _as_pair(value):
@@ -588,9 +590,9 @@ class BinnedPixelatedDetector(abtem.PixelatedDetector):
 
     Parameters
     ----------
-    max_angle : float or str
-        The maximum angle of the diffraction patterns. Either a number in radians or one of the strings
-        'limit', 'valid', or 'full'.
+    max_angle : float, str or None
+        The maximum angle of the diffraction patterns in mrad, 'limit', or 'valid'. Use None to
+        record the full angular grid.
     mode : str
         'intensity' to record the intensity, 'complex' to record the complex far field.
     save_file : str
@@ -603,7 +605,7 @@ class BinnedPixelatedDetector(abtem.PixelatedDetector):
 
     def __init__(
         self,
-        max_angle: Union[str, float] = "valid",
+        max_angle: Union[str, float, None] = "valid",
         mode="intensity",
         save_file: str = None,
         binfactor: int = None,
@@ -740,43 +742,169 @@ class BinnedPixelatedDetector(abtem.PixelatedDetector):
             measurement = measurement.write(self.save_file)
         return measurement
 
-    def detect(self, waves) -> np.ndarray:
-        """
-        Calculate the far field intensity of the wave functions and average it into the binned grid. The
-        output is cropped to include the non-suppressed frequencies from the antialiased 2D fourier
-        spectrum.
-
-        Parameters
-        ----------
-        waves: Waves object
-            The batch of wave functions to detect.
-
-        Returns
-        -------
-            Detected values. The first dimension indexes the batch size, the second and third indexes the
-            two components of the spatial frequency.
-        """
-
-        xp = abtem.device.get_array_module(waves.array)
-        abs2 = abtem.device.get_device_function(xp, "abs2")
-
-        waves = waves.far_field(max_angle=self.max_angle)
-
+    def _shifted_far_field(self, waves, max_angle, xp):
+        array = waves.far_field(max_angle=max_angle).array
         if self._mode == "intensity":
-            array = abs2(waves.array)
-        elif self._mode == "complex":
-            array = waves.array
-        else:
+            array = abtem.device.get_device_function(xp, "abs2")(array)
+        elif self._mode != "complex":
             raise ValueError()
+        return xp.fft.fftshift(array, axes=(-2, -1))
 
-        array = xp.fft.fftshift(array, axes=(-2, -1))
+    def _fine_pattern(self, waves, xp):
+        return self._shifted_far_field(waves, self.max_angle, xp)
 
-        # Mean-bin the y axis (last), then the x axis (via transposes)
-        gpts_old = array.shape[-2:]
-        gpts_new = self._binned_gpts(gpts_old)
-        array = _mean_bin_axis(array, gpts_old[1], gpts_new[1], xp)
-        array = _mean_bin_axis(
-            array.swapaxes(-2, -1), gpts_old[0], gpts_new[0], xp
-        ).swapaxes(-2, -1)
+    def detect(self, waves) -> np.ndarray:
+        """Record far-field intensity or complex amplitude on the binned detector grid.
+
+        The final two output axes are the angular axes. Any leading batch
+        dimensions of the input waves are preserved.
+        """
+        xp = abtem.device.get_array_module(waves.array)
+        with nullcontext() if xp is np else waves.array.device:
+            array = self._fine_pattern(waves, xp)
+
+            # Mean-bin the y axis (last), then the x axis (via transposes)
+            gpts_old = array.shape[-2:]
+            gpts_new = self._binned_gpts(gpts_old)
+            array = _mean_bin_axis(array, gpts_old[1], gpts_new[1], xp)
+            array = _mean_bin_axis(
+                array.swapaxes(-2, -1), gpts_old[0], gpts_new[0], xp
+            ).swapaxes(-2, -1)
 
         return array
+
+
+class DistortedPixelatedDetector(BinnedPixelatedDetector):
+    """Binned detector with third-order projector distortion from Rose, Eq. (8.89).
+
+    With ``z = alpha_x + 1j * alpha_y`` in mrad, an ideal diffraction point
+    lands at ``z * (1 + distortion * abs(z)**2)``. A positive real part
+    displaces points outward, and a positive imaginary part displaces them
+    toward increasing azimuth in the ``(alpha_x, alpha_y)`` plane.
+
+    The detector resamples the full FFT by bilinear interpolation on the fine
+    angular grid before mean-binning. It caches the interpolation indices,
+    weights, and validity mask across batches on the same grid and device.
+    ``max_angle`` selects the output window. Samples outside the source grid
+    are zero. If the radial map folds, the inverse uses the branch connected
+    to the optic axis and gives zero beyond that branch. Intensity is treated
+    as a sampled field, with no Jacobian weighting. Complex mode interpolates
+    amplitudes.
+
+    Parameters
+    ----------
+    distortion : complex
+        Cubic distortion coefficient in mrad**-2. The real and imaginary
+        parts set radial and azimuthal displacement, respectively. Zero
+        gives the same result as BinnedPixelatedDetector.
+    max_angle, mode, save_file, binfactor, gpts
+        As in BinnedPixelatedDetector.
+    """
+
+    def __init__(
+        self,
+        distortion: complex = 0j,
+        *,
+        max_angle: Union[str, float, None] = "valid",
+        mode="intensity",
+        save_file: str = None,
+        binfactor: int = None,
+        gpts: Union[int, Tuple[int, int]] = None,
+    ):
+        self._distortion = complex(distortion)
+        if not np.isfinite(self._distortion):
+            raise ValueError("distortion must be finite")
+        super().__init__(max_angle, mode, save_file, binfactor, gpts)
+        self._transform_cache = None
+
+    @property
+    def distortion(self):
+        return self._distortion
+
+    def _source_coordinates(self, output_gpts, source_gpts, sampling, xp):
+        x, y = (
+            (xp.arange(n, dtype=xp.float64) - n // 2) * step
+            for n, step in zip(output_gpts, sampling)
+        )
+        x, y = x[:, None], y[None, :]
+        target_radius_squared = x**2 + y**2
+        t_max = sum((n // 2 * step) ** 2 for n, step in zip(source_gpts, sampling))
+        a, b = self.distortion.real, self.distortion.imag
+
+        # For t = |z|**2, the forward squared radius is
+        # t * ((1 + a*t)**2 + (b*t)**2). Its first local maximum bounds the
+        # inverse branch connected to t = 0, if the derivative changes sign.
+        discriminant = a**2 - 3 * b**2
+        if a < 0 and discriminant > 0:
+            t_max = min(t_max, 1 / (-2 * a + np.sqrt(discriminant)))
+
+        max_target = t_max * ((1 + a * t_max) ** 2 + (b * t_max) ** 2)
+        lower, upper = 0.0, t_max
+        for _ in range(48):
+            t = (lower + upper) * 0.5
+            too_low = t * ((1 + a * t) ** 2 + (b * t) ** 2) < target_radius_squared
+            lower = xp.where(too_low, t, lower)
+            upper = xp.where(too_low, upper, t)
+
+        t = (lower + upper) * 0.5
+        source = (x + 1j * y) / (1 + self.distortion * t)
+        row = source.real / sampling[0] + source_gpts[0] // 2
+        col = source.imag / sampling[1] + source_gpts[1] // 2
+        return row, col, target_radius_squared <= max_target
+
+    def _build_transform(self, source_gpts, fine_gpts, sampling, dtype, xp):
+        row, col, valid = self._source_coordinates(fine_gpts, source_gpts, sampling, xp)
+
+        # Allow roundoff at the edge, then clamp the gather indices. The mask
+        # supplies zero for samples genuinely outside the FFT's support.
+        tolerance = 1e-9
+        row_limit, col_limit = source_gpts[0] - 1, source_gpts[1] - 1
+        valid &= (row >= -tolerance) & (row <= row_limit + tolerance)
+        valid &= (col >= -tolerance) & (col <= col_limit + tolerance)
+        row = xp.clip(row, 0, row_limit)
+        col = xp.clip(col, 0, col_limit)
+        row_index = row.astype(xp.int64)
+        col_index = col.astype(xp.int64)
+        return (
+            row_index,
+            col_index,
+            (row - row_index).astype(dtype),
+            (col - col_index).astype(dtype),
+            valid,
+        )
+
+    def _fine_pattern(self, waves, xp):
+        if self.distortion == 0:
+            return super()._fine_pattern(waves, xp)
+
+        fine_gpts = waves.downsampled_gpts(self.max_angle)
+        array = self._shifted_far_field(waves, None, xp)
+        source_gpts = array.shape[-2:]
+        sampling = waves.angular_sampling
+        key = (
+            None if xp is np else array.device.id,
+            self.distortion,
+            source_gpts,
+            fine_gpts,
+            sampling,
+            array.dtype,
+        )
+        cached = self._transform_cache
+        if cached is None or cached[0] != key:
+            transform = self._build_transform(
+                source_gpts, fine_gpts, sampling, array.dtype, xp
+            )
+            if xp is not np:
+                # Later batches can use a different CUDA stream.
+                xp.cuda.get_current_stream().synchronize()
+            self._transform_cache = (key, transform)
+        else:
+            transform = cached[1]
+
+        row, col, row_weight, col_weight, valid = transform
+        interpolate = abtem.device.get_device_function(xp, "interpolate_bilinear")
+        result = interpolate(
+            array.reshape((-1,) + source_gpts), row, col, row_weight, col_weight
+        )
+        result = xp.where(valid, result, 0)
+        return result.reshape(array.shape[:-2] + fine_gpts)
