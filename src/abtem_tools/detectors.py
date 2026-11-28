@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from contextlib import nullcontext
 from typing import Tuple, Union
 
@@ -775,36 +776,67 @@ class BinnedPixelatedDetector(abtem.PixelatedDetector):
 
 
 class DistortedPixelatedDetector(BinnedPixelatedDetector):
-    """Binned detector with third-order projector distortion from Rose, Eq. (8.89).
+    """Binned detector with geometrical projector distortion.
 
     With ``z = alpha_x + 1j * alpha_y`` in mrad, an ideal diffraction point
-    lands at ``z * (1 + distortion * abs(z)**2)``. A positive real part
-    displaces points outward, and a positive imaginary part displaces them
-    toward increasing azimuth in the ``(alpha_x, alpha_y)`` plane.
+    lands at ``z + distortion * z**2 * conj(z) + sum(C[p, q] * z**p * conj(z)**q)``.
+    The round-lens cubic term is Rose's Eq. (8.89). The additional terms are
+    the aperture-independent displacements obtained by differentiating
+    Rose's eikonal polynomials (8.42) and (8.43). Equation (8.113) gives the
+    quadratic terms explicitly.
 
     The detector resamples the full FFT by bilinear interpolation on the fine
     angular grid before mean-binning. It caches the interpolation indices,
     weights, and validity mask across batches on the same grid and device.
     ``max_angle`` selects the output window. Samples outside the source grid
-    are zero. If the radial map folds, the inverse uses the branch connected
-    to the optic axis and gives zero beyond that branch. Intensity is treated
-    as a sampled field, with no Jacobian weighting. Complex mode interpolates
-    amplitudes.
+    are zero. The general polynomial inverse follows straight paths from the
+    optic axis in the output plane. Pixels where it cannot continue a locally
+    invertible branch are zero. Intensity is treated as a sampled field, with
+    no Jacobian weighting. Complex mode interpolates amplitudes.
 
     Parameters
     ----------
     distortion : complex
         Cubic distortion coefficient in mrad**-2. The real and imaginary
-        parts set radial and azimuthal displacement, respectively. Zero
-        gives the same result as BinnedPixelatedDetector.
+        parts set radial and azimuthal displacement, respectively.
+    conchoidal, cross_eye, trilobe : complex
+        Quadratic coefficients for (2, 0), (1, 1), and (0, 2), respectively,
+        in mrad**-1.
+    twofold_z3, twofold_z_conj2, fourfold : complex
+        Anisotropic cubic coefficients for (3, 0), (1, 2), and (0, 3),
+        respectively, in mrad**-2.
+    distortion_terms : mapping of (int, int) to complex, optional
+        Additional coefficients ``C[p, q]`` of the forward displacement in
+        mrad**(1 - p - q). Use nonnegative powers with ``p + q >= 2``.
+        Entries add to the corresponding named coefficients, including
+        (2, 1) for ``distortion``. All coefficients are effective angular
+        displacements in the calibrated detector frame.
     max_angle, mode, save_file, binfactor, gpts
         As in BinnedPixelatedDetector.
+
+    Notes
+    -----
+    In Rose's object-plane coordinates, the displacements come from
+    ``-2 * dL / d(conj(omega))`` evaluated at ``omega = 0``. In Eq. (8.113),
+    the coefficients for (2, 0), (1, 1), and (0, 2) are
+    ``-conj(L20^(3,1))``, ``-L11^(3,1)``, and ``-L20^(3,3)``.
+    Applying the same derivative to Eq. (8.42) gives
+    ``-conj(L30^(4,2))``, ``-L21^(4,2)``, and ``-L30^(4,4)`` for (3, 0),
+    (1, 2), and (0, 3), respectively. Convert these coefficients to the
+    angular coordinate units and orientation of the detector before use.
     """
 
     def __init__(
         self,
         distortion: complex = 0j,
         *,
+        conchoidal: complex = 0j,
+        cross_eye: complex = 0j,
+        trilobe: complex = 0j,
+        twofold_z3: complex = 0j,
+        twofold_z_conj2: complex = 0j,
+        fourfold: complex = 0j,
+        distortion_terms: Mapping[Tuple[int, int], complex] | None = None,
         max_angle: Union[str, float, None] = "valid",
         mode="intensity",
         save_file: str = None,
@@ -814,6 +846,37 @@ class DistortedPixelatedDetector(BinnedPixelatedDetector):
         self._distortion = complex(distortion)
         if not np.isfinite(self._distortion):
             raise ValueError("distortion must be finite")
+        terms = {
+            (2, 0): complex(conchoidal),
+            (1, 1): complex(cross_eye),
+            (0, 2): complex(trilobe),
+            (3, 0): complex(twofold_z3),
+            (1, 2): complex(twofold_z_conj2),
+            (0, 3): complex(fourfold),
+        }
+        for powers, coefficient in (distortion_terms or {}).items():
+            if (
+                not isinstance(powers, tuple)
+                or len(powers) != 2
+                or not all(isinstance(p, (int, np.integer)) and p >= 0 for p in powers)
+                or sum(powers) < 2
+            ):
+                raise ValueError(
+                    "distortion powers must be nonnegative integers summing to at least 2"
+                )
+            p, q = powers
+            powers = (int(p), int(q))
+            terms[powers] = terms.get(powers, 0j) + complex(coefficient)
+        self._cubic_distortion = self._distortion + terms.pop((2, 1), 0j)
+        if not all(
+            np.isfinite(value) for value in (*terms.values(), self._cubic_distortion)
+        ):
+            raise ValueError("distortion coefficients must be finite")
+        self._distortion_terms = tuple(
+            (powers, coefficient)
+            for powers, coefficient in terms.items()
+            if coefficient
+        )
         super().__init__(max_angle, mode, save_file, binfactor, gpts)
         self._transform_cache = None
 
@@ -821,15 +884,9 @@ class DistortedPixelatedDetector(BinnedPixelatedDetector):
     def distortion(self):
         return self._distortion
 
-    def _source_coordinates(self, output_gpts, source_gpts, sampling, xp):
-        x, y = (
-            (xp.arange(n, dtype=xp.float64) - n // 2) * step
-            for n, step in zip(output_gpts, sampling)
-        )
-        x, y = x[:, None], y[None, :]
-        target_radius_squared = x**2 + y**2
-        t_max = sum((n // 2 * step) ** 2 for n, step in zip(source_gpts, sampling))
-        a, b = self.distortion.real, self.distortion.imag
+    def _inverse_cubic(self, target, t_max, xp):
+        target_radius_squared = target.real**2 + target.imag**2
+        a, b = self._cubic_distortion.real, self._cubic_distortion.imag
 
         # For t = |z|**2, the forward squared radius is
         # t * ((1 + a*t)**2 + (b*t)**2). Its first local maximum bounds the
@@ -847,10 +904,64 @@ class DistortedPixelatedDetector(BinnedPixelatedDetector):
             upper = xp.where(too_low, upper, t)
 
         t = (lower + upper) * 0.5
-        source = (x + 1j * y) / (1 + self.distortion * t)
+        source = target / (1 + self._cubic_distortion * t)
+        return source, target_radius_squared <= max_target
+
+    def _inverse_polynomial(self, target, tolerance, xp):
+        terms = self._distortion_terms
+        if self._cubic_distortion:
+            terms += (((2, 1), self._cubic_distortion),)
+
+        source = xp.zeros_like(target)
+        valid = xp.ones(target.shape, dtype=bool)
+        # Solve along paths from the optic axis to stay on the branch near
+        # the identity when more than one inverse can satisfy the polynomial.
+        steps = 8
+        max_iterations = 16
+        for step in range(1, steps + 1):
+            destination = target * (step / steps)
+            for iteration in range(max_iterations + 1):
+                conjugate = source.conj()
+                residual = source - destination
+                dz, dconj = 1.0, 0.0
+                for (p, q), coefficient in terms:
+                    residual += coefficient * source**p * conjugate**q
+                    if p:
+                        dz += p * coefficient * source ** (p - 1) * conjugate**q
+                    if q:
+                        dconj += q * coefficient * source**p * conjugate ** (q - 1)
+
+                # Solve dz * delta + dconj * conj(delta) = residual.
+                determinant = xp.abs(dz) ** 2 - xp.abs(dconj) ** 2
+                valid &= (
+                    (determinant > 0) & xp.isfinite(determinant) & xp.isfinite(residual)
+                )
+                pending = valid & (xp.abs(residual) > tolerance)
+                if iteration == max_iterations or not xp.any(pending):
+                    valid &= ~pending
+                    break
+                delta = (xp.conj(dz) * residual - dconj * residual.conj()) / xp.where(
+                    pending, determinant, 1.0
+                )
+                source = xp.where(pending, source - delta, source)
+            source = xp.where(valid, source, 0)
+
+        return source, valid
+
+    def _source_coordinates(self, output_gpts, source_gpts, sampling, xp):
+        x, y = (
+            (xp.arange(n, dtype=xp.float64) - n // 2) * step
+            for n, step in zip(output_gpts, sampling)
+        )
+        target = x[:, None] + 1j * y[None, :]
+        if self._distortion_terms:
+            source, valid = self._inverse_polynomial(target, min(sampling) * 1e-10, xp)
+        else:
+            t_max = sum((n // 2 * step) ** 2 for n, step in zip(source_gpts, sampling))
+            source, valid = self._inverse_cubic(target, t_max, xp)
         row = source.real / sampling[0] + source_gpts[0] // 2
         col = source.imag / sampling[1] + source_gpts[1] // 2
-        return row, col, target_radius_squared <= max_target
+        return row, col, valid
 
     def _build_transform(self, source_gpts, fine_gpts, sampling, dtype, xp):
         row, col, valid = self._source_coordinates(fine_gpts, source_gpts, sampling, xp)
@@ -874,7 +985,7 @@ class DistortedPixelatedDetector(BinnedPixelatedDetector):
         )
 
     def _fine_pattern(self, waves, xp):
-        if self.distortion == 0:
+        if not (self._cubic_distortion or self._distortion_terms):
             return super()._fine_pattern(waves, xp)
 
         fine_gpts = waves.downsampled_gpts(self.max_angle)
@@ -883,7 +994,6 @@ class DistortedPixelatedDetector(BinnedPixelatedDetector):
         sampling = waves.angular_sampling
         key = (
             None if xp is np else array.device.id,
-            self.distortion,
             source_gpts,
             fine_gpts,
             sampling,
